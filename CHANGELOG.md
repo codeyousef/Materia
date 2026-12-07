@@ -5,6 +5,23 @@ All notable changes to the Materia library will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3.0] - 2026-12-07
+
+### Added
+
+- **Optical physics & spectral dispersion (`io.materia.optics`)**: Added `OpticalMedium` with Cauchy dispersion curves, `OpticalMath` (Snell's law, Fresnel reflectance, Total Internal Reflection detection, visible wavelength-to-RGB conversion), `OpticalRayTracer` (multi-bounce 3D crystal ray tracing with TIR, brilliance, and spectral fire metrics), `CausticsProjector` (real-time spectral caustic map generation for sunlit tabletops and shallow water), and `OpticalBeamSolver` (mirrors, 50/50 splitters, dispersive diamonds, and wavelength-filtered targets).
+- **Real-time mesh plane slicing (`MeshSlicer`)**: Added half-space clipping for closed convex/faceted `BufferGeometry` with planar cap triangulation and flat facet normal generation.
+- **Procedural optical geometries (`OpticalGeometries`)**: Added triangular prism, biconvex lens, rough cloudy crystal, round brilliant-cut diamond, organic liquid mercury puddle, cut glass marble, and floating crystal shard generators.
+- **Physical material optical extensions**: Added `ior`, `dispersion`, `specularIntensity`, `specularColor`, and `internalBrilliance` to `MeshPhysicalMaterial` along with `diamond()`, `crystalGlass()`, and `mercury()` presets.
+- **Procedural studio environments (`ProceduralEnvironment`)**: Added `SUNLIT_WINDOW`, `NEON_STREET`, `WHITE_PHOTO_TENT`, and `BRIGHT_STUDIO` presets with analytical directional sampling.
+- **Acoustic harmonic chime synthesizer (`HarmonicChimeSynth`)**: Added optical-glint-to-chime synthesis (Lydian, Major Pentatonic, and Quartal glass-bell partials with cooldown & polyphony limits) plus `BrowserAudioEngine.playCrystalChime`.
+- **WebGL & WebGPU physical optical rendering**: Added `OpticalStudioRenderer` (closed-form GPU convex-polyhedron ray tracer with up to 7 internal TIR bounces, 7-band CIE spectral Cauchy dispersion, 360° HDR procedural studio environments, ray-marched liquid mercury, refractive glass marbles, sunlit travertine/shallow-water caustics, volumetric laser beams, and ACES filmic tone mapping) plus a physical/optical WebGL mesh shader and `MeshPhysicalMaterial` registration in `MaterialDescriptorRegistry` and `WebGPURenderer`.
+- **Interactive Optics Demos (`:examples:optics-demos`)**: Added all five interactive demos — *Sunlit Caustics Sandbox*, *Live Gem Cutter*, *Optical Puzzle*, *Acoustic Crystal Toy*, and *Hyper-Tactile Macro Inspector* — in one browser showcase and JVM runner.
+
+### Tests
+
+- Added common unit tests covering Cauchy dispersion, Snell/TIR refraction, 3D gem ray tracing, `MeshSlicer` planar capping, `CausticsProjector`, `OpticalBeamSolver`, `ProceduralEnvironment`, `HarmonicChimeSynth`, and all five optics demo controllers.
+
 ## [0.4.2.2] - 2026-07-11
 
 ### Fixed

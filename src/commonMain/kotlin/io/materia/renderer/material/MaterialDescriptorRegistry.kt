@@ -3,6 +3,7 @@ package io.materia.renderer.material
 import io.materia.core.scene.Material
 import io.materia.material.Blending
 import io.materia.material.MeshBasicMaterial
+import io.materia.material.MeshPhysicalMaterial
 import io.materia.material.MeshStandardMaterial
 import io.materia.material.Side
 import io.materia.renderer.geometry.GeometryAttribute
@@ -217,6 +218,19 @@ object MaterialDescriptorRegistry {
         return when (material) {
             is MeshBasicMaterial -> resolveBasic(descriptor, material)
             is MeshStandardMaterial -> resolveStandard(descriptor, material)
+            is MeshPhysicalMaterial -> resolveStandard(
+                descriptor,
+                MeshStandardMaterial(
+                    color = material.color,
+                    metalness = material.metalness,
+                    roughness = material.roughness,
+                    transparent = material.transparent || material.hasTransmission(),
+                    opacity = material.opacity,
+                    map = material.map,
+                    vertexColors = material.vertexColors,
+                    flatShading = material.flatShading
+                )
+            )
             else -> null
         }
     }
@@ -285,7 +299,7 @@ object MaterialDescriptorRegistry {
         )
         registerInternal(
             descriptor = standardDescriptor,
-            materials = listOf(MeshStandardMaterial::class),
+            materials = listOf(MeshStandardMaterial::class, MeshPhysicalMaterial::class),
             replaceExisting = true
         )
     }

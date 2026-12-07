@@ -14,6 +14,7 @@ import io.materia.material.BlendMode as StandardBlendMode
 import io.materia.material.Blending as BasicBlending
 import io.materia.material.MaterialSide as StandardMaterialSide
 import io.materia.material.MeshBasicMaterial
+import io.materia.material.MeshPhysicalMaterial
 import io.materia.material.MeshStandardMaterial
 import io.materia.material.Side as BasicSide
 import io.materia.optimization.Frustum
@@ -822,12 +823,20 @@ class WebGPURenderer(private val canvas: HTMLCanvasElement) : Renderer, LayeredR
 
         val hasEnvironment = environmentBinding != null
 
-        // When no environment map is available, downgrade MeshStandardMaterial to
-        // MeshBasicMaterial so the pipeline can be created without IBL bindings.
-        val material = if (!hasEnvironment && originalMaterial is MeshStandardMaterial) {
-            originalMaterial.toWebGpuBasicFallback()
-        } else {
-            originalMaterial
+        // When no environment map is available, downgrade MeshStandardMaterial / MeshPhysicalMaterial
+        // to MeshBasicMaterial so the pipeline can be created without IBL bindings.
+        val material = when {
+            !hasEnvironment && originalMaterial is MeshStandardMaterial ->
+                originalMaterial.toWebGpuBasicFallback()
+            !hasEnvironment && originalMaterial is MeshPhysicalMaterial ->
+                MeshBasicMaterial().apply {
+                    color = originalMaterial.color.clone()
+                    opacity = originalMaterial.opacity
+                    transparent = originalMaterial.transparent || originalMaterial.hasTransmission()
+                    map = originalMaterial.map
+                    vertexColors = originalMaterial.vertexColors
+                }
+            else -> originalMaterial
         }
 
         val resolvedDescriptor = MaterialDescriptorRegistry.resolve(material) ?: run {
@@ -839,6 +848,34 @@ class WebGPURenderer(private val canvas: HTMLCanvasElement) : Renderer, LayeredR
 
         val materialUniforms = when (material) {
             is MeshStandardMaterial -> {
+                val baseColor = floatArrayOf(
+                    material.color.r,
+                    material.color.g,
+                    material.color.b,
+                    material.opacity
+                )
+                val roughness = PrefilterMipSelector.clamp01(material.roughness)
+                val envIntensity = if (hasEnvironment) material.envMapIntensity else 0f
+                val uniforms = MaterialUniformData(
+                    baseColor = baseColor,
+                    roughness = roughness,
+                    metalness = material.metalness,
+                    envIntensity = envIntensity,
+                    prefilterMipCount = environmentBinding?.mipCount ?: 1,
+                    cameraPosition = cameraPosition,
+                    ambientColor = lightingUniforms.ambientColor,
+                    fogColor = lightingUniforms.fogColor,
+                    fogParams = lightingUniforms.fogParams,
+                    mainLightDirection = lightingUniforms.mainLightDirection,
+                    mainLightColor = lightingUniforms.mainLightColor
+                )
+                if (hasEnvironment) {
+                    environmentBinding?.let { statsTracker.recordIBLMaterial(roughness, it.mipCount) }
+                }
+                uniforms
+            }
+
+            is MeshPhysicalMaterial -> {
                 val baseColor = floatArrayOf(
                     material.color.r,
                     material.color.g,

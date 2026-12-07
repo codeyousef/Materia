@@ -3,13 +3,17 @@ package io.materia.renderer.webgl
 import io.materia.camera.Camera
 import io.materia.core.math.Color
 import io.materia.core.math.Matrix4
+import io.materia.core.math.Vector3
 import io.materia.core.scene.Background
 import io.materia.core.scene.DrawMode
 import io.materia.core.scene.Mesh
 import io.materia.core.scene.Scene
 import io.materia.geometry.BufferAttribute
 import io.materia.geometry.InstancedPointsGeometry
+import io.materia.lighting.ProceduralEnvironmentPreset
+import io.materia.material.Blending
 import io.materia.material.MeshBasicMaterial
+import io.materia.material.MeshPhysicalMaterial
 import io.materia.material.MeshStandardMaterial
 import io.materia.points.Points
 import io.materia.points.PointsMaterial
@@ -40,6 +44,7 @@ import org.khronos.webgl.WebGLRenderingContext.Companion.MIRRORED_REPEAT
 import org.khronos.webgl.WebGLRenderingContext.Companion.NEAREST
 import org.khronos.webgl.WebGLRenderingContext.Companion.NEAREST_MIPMAP_LINEAR
 import org.khronos.webgl.WebGLRenderingContext.Companion.NEAREST_MIPMAP_NEAREST
+import org.khronos.webgl.WebGLRenderingContext.Companion.ONE
 import org.khronos.webgl.WebGLRenderingContext.Companion.ONE_MINUS_SRC_ALPHA
 import org.khronos.webgl.WebGLRenderingContext.Companion.POINTS
 import org.khronos.webgl.WebGLRenderingContext.Companion.REPEAT
@@ -97,6 +102,33 @@ class WebGLRenderer(
     private var opacityLocation: WebGLUniformLocation? = null
     private var alphaTestLocation: WebGLUniformLocation? = null
 
+    // Physical / optical shader program (MeshPhysicalMaterial & lit MeshStandardMaterial)
+    private var physicalProgram: WebGLProgram? = null
+    private var physicalVertexShader: org.khronos.webgl.WebGLShader? = null
+    private var physicalFragmentShader: org.khronos.webgl.WebGLShader? = null
+    private var physPositionLocation: Int = -1
+    private var physNormalLocation: Int = -1
+    private var physColorLocation: Int = -1
+    private var physUvLocation: Int = -1
+    private var physMvpLocation: WebGLUniformLocation? = null
+    private var physModelLocation: WebGLUniformLocation? = null
+    private var physCameraPosLocation: WebGLUniformLocation? = null
+    private var physLightDirLocation: WebGLUniformLocation? = null
+    private var physLightColorLocation: WebGLUniformLocation? = null
+    private var physBaseColorLocation: WebGLUniformLocation? = null
+    private var physEmissiveLocation: WebGLUniformLocation? = null
+    private var physPbrParamsLocation: WebGLUniformLocation? = null
+    private var physOpticalParamsLocation: WebGLUniformLocation? = null
+    private var physOpacityLocation: WebGLUniformLocation? = null
+    private var physEnvPresetLocation: WebGLUniformLocation? = null
+    private var physTextureLocation: WebGLUniformLocation? = null
+    private var physUseTextureLocation: WebGLUniformLocation? = null
+    private val modelMatrixBuffer = Float32Array(16)
+    private var currentEnvPresetId: Int = 0
+    private var currentLightDir = Vector3(0.55f, 0.72f, 0.42f).normalize()
+    private var currentLightColor = Color(1f, 0.98f, 0.92f)
+    private var currentCameraPos = Vector3(0f, 0f, 5f)
+
     private var rendererCapabilities: RendererCapabilities =
         RendererCapabilities(backend = BackendType.WEBGL)
     private var supportsUint32Indices: Boolean = false
@@ -119,6 +151,7 @@ class WebGLRenderer(
         return try {
             setupContext(config)
             setupProgram()
+            setupPhysicalProgram()
             rendererCapabilities = queryCapabilities()
             configureDefaultState()
             resize(canvas.width.takeIf { it > 0 } ?: canvas.clientWidth,
@@ -187,24 +220,53 @@ class WebGLRenderer(
         camera.updateProjectionMatrix()
         viewProjectionMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
 
+        val envPresetRaw = scene.userData[ProceduralEnvironmentPreset.SCENE_USER_DATA_KEY]
+        val envPreset = when (envPresetRaw) {
+            is ProceduralEnvironmentPreset -> envPresetRaw
+            is Int -> ProceduralEnvironmentPreset.fromId(envPresetRaw)
+            else -> ProceduralEnvironmentPreset.SUNLIT_WINDOW
+        }
+        currentEnvPresetId = envPreset.id
+        currentLightDir = (scene.userData["keyLightDirection"] as? Vector3)?.clone()?.normalize()
+            ?: envPreset.defaultLightDirection
+        currentLightColor = (scene.userData["keyLightColor"] as? Color)
+            ?: envPreset.keyLightColor
+        currentCameraPos = camera.position.clone()
+
         var drawCalls = 0
         var triangles = 0
+        val opaqueMeshes = mutableListOf<Mesh>()
+        val transparentMeshes = mutableListOf<Mesh>()
+        val pointNodes = mutableListOf<Points>()
+
         scene.traverseVisible { node ->
             when {
                 node is Mesh && node.visible -> {
-                    val buffers = prepareMeshBuffers(node) ?: return@traverseVisible
-                    visitedIds.add(node.id)
-                    triangles += drawMesh(node, buffers, viewProjectionMatrix)
-                    drawCalls++
+                    val info = resolveMaterialInfo(node.material)
+                    if (info.transparent) transparentMeshes.add(node) else opaqueMeshes.add(node)
                 }
-
-                node is Points && node.visible -> {
-                    val buffers = preparePointsBuffers(node) ?: return@traverseVisible
-                    visitedIds.add(node.id)
-                    triangles += drawPoints(node, buffers, viewProjectionMatrix)
-                    drawCalls++
-                }
+                node is Points && node.visible -> pointNodes.add(node)
             }
+        }
+
+        // Draw opaque meshes first, then transparent/optical meshes so glass & beams composite cleanly
+        for (node in opaqueMeshes) {
+            val buffers = prepareMeshBuffers(node) ?: continue
+            visitedIds.add(node.id)
+            triangles += drawMesh(node, buffers, viewProjectionMatrix)
+            drawCalls++
+        }
+        for (node in transparentMeshes) {
+            val buffers = prepareMeshBuffers(node) ?: continue
+            visitedIds.add(node.id)
+            triangles += drawMesh(node, buffers, viewProjectionMatrix)
+            drawCalls++
+        }
+        for (node in pointNodes) {
+            val buffers = preparePointsBuffers(node) ?: continue
+            visitedIds.add(node.id)
+            triangles += drawPoints(node, buffers, viewProjectionMatrix)
+            drawCalls++
         }
         return drawCalls to triangles
     }
@@ -239,10 +301,16 @@ class WebGLRenderer(
         program?.let { gl.deleteProgram(it) }
         vertexShader?.let { gl.deleteShader(it) }
         fragmentShader?.let { gl.deleteShader(it) }
+        physicalProgram?.let { gl.deleteProgram(it) }
+        physicalVertexShader?.let { gl.deleteShader(it) }
+        physicalFragmentShader?.let { gl.deleteShader(it) }
 
         program = null
         vertexShader = null
         fragmentShader = null
+        physicalProgram = null
+        physicalVertexShader = null
+        physicalFragmentShader = null
         initialised = false
     }
 
@@ -364,6 +432,246 @@ class WebGLRenderer(
         useTextureLocation = gl.getUniformLocation(linkedProgram, "uUseTexture")
         opacityLocation = gl.getUniformLocation(linkedProgram, "uOpacity")
         alphaTestLocation = gl.getUniformLocation(linkedProgram, "uAlphaTest")
+    }
+
+    private fun setupPhysicalProgram() {
+        val vertexSource = """
+            attribute vec3 aPosition;
+            attribute vec3 aNormal;
+            attribute vec3 aColor;
+            attribute vec2 aUV;
+            uniform mat4 uMVP;
+            uniform mat4 uModel;
+            varying vec3 vWorldPos;
+            varying vec3 vWorldNormal;
+            varying vec3 vColor;
+            varying vec2 vUV;
+            void main() {
+                vec4 worldPos = uModel * vec4(aPosition, 1.0);
+                vWorldPos = worldPos.xyz;
+                vWorldNormal = normalize((uModel * vec4(aNormal, 0.0)).xyz);
+                vColor = aColor;
+                vUV = aUV;
+                gl_Position = uMVP * vec4(aPosition, 1.0);
+            }
+        """.trimIndent()
+
+        val fragmentSource = """
+            precision highp float;
+            varying vec3 vWorldPos;
+            varying vec3 vWorldNormal;
+            varying vec3 vColor;
+            varying vec2 vUV;
+
+            uniform vec3 uCameraPos;
+            uniform vec3 uLightDir;
+            uniform vec3 uLightColor;
+            uniform vec3 uBaseColor;
+            uniform vec3 uEmissive;
+            uniform vec4 uPbrParams;     // x=metalness, y=roughness, z=ior, w=dispersion
+            uniform vec4 uOpticalParams; // x=transmission, y=clearcoat, z=iridescence, w=internalBrilliance
+            uniform float uOpacity;
+            uniform float uEnvPreset;
+            uniform sampler2D uTexture;
+            uniform bool uUseTexture;
+
+            vec3 sampleEnv(vec3 d, float preset) {
+                vec3 dir = normalize(d);
+                if (preset > 0.5 && preset < 1.5) {
+                    // Neon Street
+                    float up = clamp(dir.y, -1.0, 1.0);
+                    vec3 col = vec3(0.04, 0.05, 0.11) + vec3(0.03, 0.04, 0.08) * max(0.0, up);
+                    float cyanSign = max(0.0, 1.0 - abs(dir.x + 0.65) * 3.5) * max(0.0, 1.0 - abs(dir.y - 0.18) * 2.2);
+                    float magSign = max(0.0, 1.0 - abs(dir.x - 0.62) * 3.2) * max(0.0, 1.0 - abs(dir.y - 0.12) * 2.0);
+                    float amber = max(0.0, 1.0 - abs(dir.z - 0.70) * 2.8) * max(0.0, 1.0 - abs(dir.y - 0.45) * 2.8);
+                    float wet = dir.y < -0.05 ? (sin(dir.x * 14.0) * 0.5 + 0.5) * 0.35 : 0.0;
+                    col += vec3(0.10, 1.55, 1.95) * cyanSign;
+                    col += vec3(1.90, 0.22, 1.65) * magSign;
+                    col += vec3(1.45, 0.85, 0.22) * amber;
+                    col += vec3(0.50, 0.35, 0.75) * wet;
+                    return col;
+                } else if (preset >= 1.5 && preset < 2.5) {
+                    // White Photography Tent
+                    float v = 0.72 + 0.18 * (dir.y * 0.5 + 0.5);
+                    if (dir.y > 0.62 && abs(dir.x) < 0.62 && abs(dir.z) < 0.62) v += 1.05;
+                    if (dir.x < -0.62 && abs(dir.y - 0.20) < 0.38) v += 0.75;
+                    if (dir.x > 0.62 && abs(dir.y - 0.20) < 0.38) v += 0.65;
+                    if (abs(dir.x - 0.35) < 0.11 && dir.y > -0.10 && dir.y < 0.55 && dir.z > 0.20) v -= 0.58;
+                    if (abs(dir.x + 0.42) < 0.09 && dir.y > -0.05 && dir.y < 0.45 && dir.z < -0.15) v -= 0.48;
+                    v = max(0.08, v);
+                    return vec3(v, v * 1.005, v * 1.015);
+                } else if (preset >= 2.5) {
+                    // Bright Studio
+                    float skyT = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+                    float sun = pow(max(0.0, dot(dir, normalize(uLightDir))), 20.0) * 1.65;
+                    return vec3(0.55, 0.55, 0.54) + vec3(0.35, 0.36, 0.38) * skyT + uLightColor * sun;
+                } else {
+                    // Sunlit Window
+                    float skyT = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+                    vec3 col = vec3(0.28, 0.27, 0.25) + vec3(0.42, 0.45, 0.52) * skyT;
+                    if (dir.x > 0.24 && dir.y > -0.15 && dir.y < 0.78 && abs(dir.z) < 0.56) {
+                        bool mullion = abs(dir.y - 0.30) < 0.035 || abs(dir.z) < 0.035;
+                        if (!mullion) {
+                            col += vec3(1.48, 1.40, 1.24);
+                        } else {
+                            col *= 0.42;
+                        }
+                    }
+                    float sun = pow(max(0.0, dot(dir, normalize(uLightDir))), 24.0) * 1.85;
+                    return col + uLightColor * sun;
+                }
+            }
+
+            vec3 spectralRainbow(float t) {
+                vec3 c = clamp(abs(mod(t * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+                return c * c * (3.0 - 2.0 * c);
+            }
+
+            vec3 acesToneMap(vec3 x) {
+                return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+            }
+
+            void main() {
+                vec3 N = normalize(vWorldNormal);
+                if (!gl_FrontFacing) N = -N;
+                vec3 V = normalize(uCameraPos - vWorldPos);
+                vec3 L = normalize(uLightDir);
+                vec3 H = normalize(L + V);
+
+                float metalness = clamp(uPbrParams.x, 0.0, 1.0);
+                float roughness = clamp(uPbrParams.y, 0.015, 1.0);
+                float ior = max(1.01, uPbrParams.z);
+                float dispersion = clamp(uPbrParams.w, 0.0, 1.5);
+
+                float transmission = clamp(uOpticalParams.x, 0.0, 1.0);
+                float clearcoat = clamp(uOpticalParams.y, 0.0, 1.0);
+                float iridescence = clamp(uOpticalParams.z, 0.0, 1.0);
+                float brilliance = clamp(uOpticalParams.w, 0.0, 1.5);
+
+                vec3 albedo = uBaseColor * vColor;
+                if (uUseTexture) {
+                    albedo *= texture2D(uTexture, vUV).rgb;
+                }
+
+                float NdotV = max(0.001, dot(N, V));
+                float NdotL = max(0.0, dot(N, L));
+                float NdotH = max(0.0, dot(N, H));
+
+                // Dielectric / conductor Schlick Fresnel
+                float f0Scalar = pow((ior - 1.0) / (ior + 1.0), 2.0);
+                vec3 F0 = mix(vec3(f0Scalar), albedo, metalness);
+                vec3 F = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
+
+                // Direct specular glint (sharp for gems & mercury)
+                float specPower = mix(240.0, 10.0, roughness * roughness);
+                float spec = pow(NdotH, specPower) * (0.35 + 1.85 * (1.0 - roughness));
+                vec3 directSpec = uLightColor * spec * mix(F, vec3(1.0), 0.35);
+
+                // Reflection from procedural environment
+                vec3 R = reflect(-V, N);
+                vec3 envRefl = sampleEnv(R, uEnvPreset);
+                // Soften environment for rougher surfaces
+                vec3 envBlur = sampleEnv(normalize(mix(R, N, roughness * 0.7)), uEnvPreset);
+                vec3 reflection = mix(envRefl, envBlur, roughness);
+
+                // Chromatic dispersion & internal refraction / TIR fire
+                vec3 refracted = vec3(0.0);
+                if (transmission > 0.01) {
+                    float etaBase = 1.0 / ior;
+                    float spread = dispersion * 0.055;
+                    vec3 refrR = refract(-V, N, clamp(etaBase + spread, 0.25, 0.99));
+                    vec3 refrG = refract(-V, N, clamp(etaBase, 0.25, 0.99));
+                    vec3 refrB = refract(-V, N, clamp(etaBase - spread, 0.25, 0.99));
+
+                    // Fallback to internal reflection on TIR
+                    if (length(refrR) < 0.01) refrR = reflect(-V, N);
+                    if (length(refrG) < 0.01) refrG = reflect(-V, N);
+                    if (length(refrB) < 0.01) refrB = reflect(-V, N);
+
+                    // Second internal bounce approximation for faceted sparkle
+                    vec3 bounceR = reflect(refrR, normalize(N + vec3(0.18, -0.45, 0.12)));
+                    vec3 bounceG = reflect(refrG, normalize(N + vec3(0.0, -0.45, 0.0)));
+                    vec3 bounceB = reflect(refrB, normalize(N + vec3(-0.18, -0.45, -0.12)));
+
+                    vec3 envR = mix(sampleEnv(refrR, uEnvPreset), sampleEnv(bounceR, uEnvPreset), 0.45 + 0.45 * brilliance);
+                    vec3 envG = mix(sampleEnv(refrG, uEnvPreset), sampleEnv(bounceG, uEnvPreset), 0.45 + 0.45 * brilliance);
+                    vec3 envB = mix(sampleEnv(refrB, uEnvPreset), sampleEnv(bounceB, uEnvPreset), 0.45 + 0.45 * brilliance);
+
+                    refracted = vec3(envR.r, envG.g, envB.b) * albedo;
+
+                    // Spectral fire flashes along facet angles
+                    float firePhase = fract(dot(N, L) * 2.3 + dot(N, V) * 1.9 + vWorldPos.x * 0.7 + vWorldPos.z * 0.7);
+                    float fireSpark = pow(max(0.0, dot(reflect(-L, N), V)), 18.0) + pow(1.0 - NdotV, 3.0) * 0.55;
+                    vec3 fireColor = spectralRainbow(firePhase) * dispersion * (0.45 + 1.35 * brilliance) * fireSpark;
+                    refracted += fireColor;
+                }
+
+                // Diffuse term (suppressed for metals & clear transmissive glass)
+                vec3 diffuse = albedo * (0.28 + 0.72 * NdotL * uLightColor) * (1.0 - metalness) * (1.0 - transmission * 0.88);
+
+                // Clearcoat & iridescence
+                vec3 coat = vec3(0.0);
+                if (clearcoat > 0.01) {
+                    float coatSpec = pow(NdotH, 320.0) * clearcoat * 1.4;
+                    coat = uLightColor * coatSpec + envRefl * clearcoat * 0.18 * pow(1.0 - NdotV, 4.0);
+                }
+                vec3 irid = vec3(0.0);
+                if (iridescence > 0.01) {
+                    irid = spectralRainbow(NdotV * 1.8 + 0.25) * iridescence * (0.25 + 0.75 * pow(1.0 - NdotV, 2.0)) * 0.45;
+                }
+
+                vec3 color = diffuse + refracted * transmission * (1.0 - F * 0.55) + reflection * F * (0.85 + 0.45 * metalness) + directSpec + coat + irid + uEmissive;
+                color = acesToneMap(color);
+
+                float outAlpha = uOpacity;
+                if (transmission > 0.01) {
+                    float edgeAlpha = mix(uOpacity * 0.76, 1.0, clamp(F.r * 1.4 + brilliance * 0.28, 0.0, 1.0));
+                    outAlpha = clamp(edgeAlpha, 0.25, 1.0);
+                }
+                gl_FragColor = vec4(color, outAlpha);
+            }
+        """.trimIndent()
+
+        val vertex = compileShader(VERTEX_SHADER, vertexSource, "webgl_physical.vert")
+        val fragment = compileShader(FRAGMENT_SHADER, fragmentSource, "webgl_physical.frag")
+        val linkedProgram = gl.createProgram() ?: error("Unable to create WebGL physical program")
+        gl.attachShader(linkedProgram, vertex)
+        gl.attachShader(linkedProgram, fragment)
+        gl.linkProgram(linkedProgram)
+
+        val linkStatus = gl.getProgramParameter(linkedProgram, LINK_STATUS) as? Boolean ?: false
+        if (!linkStatus) {
+            val log = gl.getProgramInfoLog(linkedProgram) ?: "Unknown error"
+            gl.deleteProgram(linkedProgram)
+            throw RendererInitializationException.DeviceCreationFailedException(
+                backend = BackendType.WEBGL,
+                adapterInfo = "WebGL physical optical shader program",
+                reason = log
+            )
+        }
+
+        physicalProgram = linkedProgram
+        physicalVertexShader = vertex
+        physicalFragmentShader = fragment
+
+        physPositionLocation = gl.getAttribLocation(linkedProgram, "aPosition")
+        physNormalLocation = gl.getAttribLocation(linkedProgram, "aNormal")
+        physColorLocation = gl.getAttribLocation(linkedProgram, "aColor")
+        physUvLocation = gl.getAttribLocation(linkedProgram, "aUV")
+
+        physMvpLocation = gl.getUniformLocation(linkedProgram, "uMVP")
+        physModelLocation = gl.getUniformLocation(linkedProgram, "uModel")
+        physCameraPosLocation = gl.getUniformLocation(linkedProgram, "uCameraPos")
+        physLightDirLocation = gl.getUniformLocation(linkedProgram, "uLightDir")
+        physLightColorLocation = gl.getUniformLocation(linkedProgram, "uLightColor")
+        physBaseColorLocation = gl.getUniformLocation(linkedProgram, "uBaseColor")
+        physEmissiveLocation = gl.getUniformLocation(linkedProgram, "uEmissive")
+        physPbrParamsLocation = gl.getUniformLocation(linkedProgram, "uPbrParams")
+        physOpticalParamsLocation = gl.getUniformLocation(linkedProgram, "uOpticalParams")
+        physOpacityLocation = gl.getUniformLocation(linkedProgram, "uOpacity")
+        physEnvPresetLocation = gl.getUniformLocation(linkedProgram, "uEnvPreset")
+        physTextureLocation = gl.getUniformLocation(linkedProgram, "uTexture")
+        physUseTextureLocation = gl.getUniformLocation(linkedProgram, "uUseTexture")
     }
 
     private fun compileShader(
@@ -515,6 +823,7 @@ class WebGLRenderer(
 
         val colorAttribute = geometry.getAttribute("color")
         val uvAttribute = geometry.getAttribute("uv")
+        val normalAttribute = geometry.getAttribute("normal")
         val materialInfo = resolveMaterialInfo(mesh.material)
         val volumeTexture = (mesh.material as? MeshBasicMaterial)?.map as? Data3DTexture
         val texture = resolveBaseColorTexture(mesh.material)
@@ -528,7 +837,8 @@ class WebGLRenderer(
             position = positionAttribute,
             color = colorAttribute,
             uv = uvAttribute,
-            materialColor = materialInfo.color,
+            normal = normalAttribute,
+            materialColor = if (materialInfo.usePhysicalShader) Color.WHITE else materialInfo.color,
             useVertexColors = materialInfo.useVertexColors,
             volumeTexture = volumeTexture
         )
@@ -596,7 +906,9 @@ class WebGLRenderer(
             texture = cachedTexture?.texture,
             opacity = materialInfo.opacity,
             alphaTest = materialInfo.alphaTest,
-            transparent = materialInfo.transparent
+            transparent = materialInfo.transparent,
+            additiveBlending = materialInfo.additiveBlending,
+            usePhysicalShader = materialInfo.usePhysicalShader
         )
         meshBuffers[mesh.id] = buffers
         gl.bindBuffer(ARRAY_BUFFER, null)
@@ -668,7 +980,9 @@ class WebGLRenderer(
             texture = null,
             opacity = 1f,
             alphaTest = 0f,
-            transparent = false
+            transparent = false,
+            additiveBlending = false,
+            usePhysicalShader = false
         )
 
         meshBuffers[points.id] = buffers
@@ -677,24 +991,35 @@ class WebGLRenderer(
     }
 
     private fun drawMesh(mesh: Mesh, buffers: MeshBuffers, viewProjection: Matrix4): Int {
+        if (buffers.usePhysicalShader && physicalProgram != null) {
+            return drawPhysicalMesh(mesh, buffers, viewProjection)
+        }
+        gl.useProgram(program)
         gl.bindBuffer(ARRAY_BUFFER, buffers.vertexBuffer)
-        gl.vertexAttribPointer(
-            positionLocation,
-            POSITION_COMPONENTS,
-            FLOAT,
-            false,
-            VERTEX_STRIDE_BYTES,
-            0
-        )
-        gl.vertexAttribPointer(
-            colorLocation,
-            COLOR_COMPONENTS,
-            FLOAT,
-            false,
-            VERTEX_STRIDE_BYTES,
-            COLOR_OFFSET_BYTES
-        )
+        if (positionLocation >= 0) {
+            gl.enableVertexAttribArray(positionLocation)
+            gl.vertexAttribPointer(
+                positionLocation,
+                POSITION_COMPONENTS,
+                FLOAT,
+                false,
+                VERTEX_STRIDE_BYTES,
+                0
+            )
+        }
+        if (colorLocation >= 0) {
+            gl.enableVertexAttribArray(colorLocation)
+            gl.vertexAttribPointer(
+                colorLocation,
+                COLOR_COMPONENTS,
+                FLOAT,
+                false,
+                VERTEX_STRIDE_BYTES,
+                COLOR_OFFSET_BYTES
+            )
+        }
         if (uvLocation >= 0) {
+            gl.enableVertexAttribArray(uvLocation)
             gl.vertexAttribPointer(
                 uvLocation,
                 UV_COMPONENTS,
@@ -705,6 +1030,7 @@ class WebGLRenderer(
             )
         }
         if (sizeLocation >= 0) {
+            gl.enableVertexAttribArray(sizeLocation)
             gl.vertexAttribPointer(
                 sizeLocation,
                 SIZE_COMPONENTS,
@@ -745,7 +1071,133 @@ class WebGLRenderer(
         return buffers.triangles
     }
 
+    private fun drawPhysicalMesh(mesh: Mesh, buffers: MeshBuffers, viewProjection: Matrix4): Int {
+        gl.useProgram(physicalProgram)
+        gl.bindBuffer(ARRAY_BUFFER, buffers.vertexBuffer)
+        if (physPositionLocation >= 0) {
+            gl.enableVertexAttribArray(physPositionLocation)
+            gl.vertexAttribPointer(physPositionLocation, POSITION_COMPONENTS, FLOAT, false, VERTEX_STRIDE_BYTES, 0)
+        }
+        if (physColorLocation >= 0) {
+            gl.enableVertexAttribArray(physColorLocation)
+            gl.vertexAttribPointer(physColorLocation, COLOR_COMPONENTS, FLOAT, false, VERTEX_STRIDE_BYTES, COLOR_OFFSET_BYTES)
+        }
+        if (physUvLocation >= 0) {
+            gl.enableVertexAttribArray(physUvLocation)
+            gl.vertexAttribPointer(physUvLocation, UV_COMPONENTS, FLOAT, false, VERTEX_STRIDE_BYTES, UV_OFFSET_BYTES)
+        }
+        if (physNormalLocation >= 0) {
+            gl.enableVertexAttribArray(physNormalLocation)
+            gl.vertexAttribPointer(physNormalLocation, NORMAL_COMPONENTS, FLOAT, false, VERTEX_STRIDE_BYTES, NORMAL_OFFSET_BYTES)
+        }
+
+        if (buffers.indexBuffer != null && buffers.indexCount > 0) {
+            gl.bindBuffer(ELEMENT_ARRAY_BUFFER, buffers.indexBuffer)
+        } else {
+            gl.bindBuffer(ELEMENT_ARRAY_BUFFER, null)
+        }
+
+        modelViewProjectionMatrix.multiplyMatrices(viewProjection, mesh.matrixWorld)
+        fillMatrixBuffer(modelViewProjectionMatrix.elements, matrixBuffer)
+        fillMatrixBuffer(mesh.matrixWorld.elements, modelMatrixBuffer)
+        physMvpLocation?.let { gl.uniformMatrix4fv(it, false, matrixBuffer) }
+        physModelLocation?.let { gl.uniformMatrix4fv(it, false, modelMatrixBuffer) }
+
+        physCameraPosLocation?.let { gl.uniform3f(it, currentCameraPos.x, currentCameraPos.y, currentCameraPos.z) }
+        physLightDirLocation?.let { gl.uniform3f(it, currentLightDir.x, currentLightDir.y, currentLightDir.z) }
+        physLightColorLocation?.let { gl.uniform3f(it, currentLightColor.r, currentLightColor.g, currentLightColor.b) }
+        physEnvPresetLocation?.let { gl.uniform1f(it, currentEnvPresetId.toFloat()) }
+
+        when (val mat = mesh.material) {
+            is MeshPhysicalMaterial -> {
+                physBaseColorLocation?.let { gl.uniform3f(it, mat.color.r, mat.color.g, mat.color.b) }
+                physEmissiveLocation?.let {
+                    gl.uniform3f(
+                        it,
+                        mat.emissive.r * mat.emissiveIntensity,
+                        mat.emissive.g * mat.emissiveIntensity,
+                        mat.emissive.b * mat.emissiveIntensity
+                    )
+                }
+                physPbrParamsLocation?.let {
+                    gl.uniform4f(it, mat.metalness, mat.roughness, mat.getEffectiveIOR(), mat.dispersion)
+                }
+                physOpticalParamsLocation?.let {
+                    gl.uniform4f(it, mat.transmission, mat.clearcoat, mat.iridescence, mat.internalBrilliance)
+                }
+                physOpacityLocation?.let { gl.uniform1f(it, mat.opacity.coerceIn(0f, 1f)) }
+            }
+
+            is MeshStandardMaterial -> {
+                physBaseColorLocation?.let { gl.uniform3f(it, mat.color.r, mat.color.g, mat.color.b) }
+                physEmissiveLocation?.let {
+                    gl.uniform3f(
+                        it,
+                        mat.emissive.r * mat.emissiveIntensity,
+                        mat.emissive.g * mat.emissiveIntensity,
+                        mat.emissive.b * mat.emissiveIntensity
+                    )
+                }
+                physPbrParamsLocation?.let {
+                    gl.uniform4f(it, mat.metalness, mat.roughness, 1.5f, 0f)
+                }
+                physOpticalParamsLocation?.let {
+                    gl.uniform4f(it, 0f, 0f, 0f, 0f)
+                }
+                physOpacityLocation?.let { gl.uniform1f(it, mat.opacity.coerceIn(0f, 1f)) }
+            }
+
+            else -> {
+                physBaseColorLocation?.let { gl.uniform3f(it, 1f, 1f, 1f) }
+                physEmissiveLocation?.let { gl.uniform3f(it, 0f, 0f, 0f) }
+                physPbrParamsLocation?.let { gl.uniform4f(it, 0f, 0.4f, 1.5f, 0f) }
+                physOpticalParamsLocation?.let { gl.uniform4f(it, 0f, 0f, 0f, 0f) }
+                physOpacityLocation?.let { gl.uniform1f(it, 1f) }
+            }
+        }
+
+        if (buffers.transparent) {
+            gl.enable(BLEND)
+            if (buffers.additiveBlending) {
+                gl.blendFunc(SRC_ALPHA, ONE)
+            } else {
+                gl.blendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
+            }
+        } else {
+            gl.disable(BLEND)
+        }
+
+        val tex = buffers.texture
+        if (tex != null) {
+            gl.activeTexture(TEXTURE0)
+            gl.bindTexture(TEXTURE_2D, tex)
+            physTextureLocation?.let { gl.uniform1i(it, 0) }
+            physUseTextureLocation?.let { gl.uniform1i(it, 1) }
+        } else {
+            gl.bindTexture(TEXTURE_2D, null)
+            physUseTextureLocation?.let { gl.uniform1i(it, 0) }
+        }
+
+        mesh.onBeforeRender?.invoke(mesh)
+
+        if (buffers.indexBuffer != null && buffers.indexCount > 0) {
+            val indexType = if (buffers.usesUint32) {
+                require(supportsUint32Indices) { "32-bit indices not supported by this context" }
+                UNSIGNED_INT
+            } else {
+                WebGLRenderingContext.UNSIGNED_SHORT
+            }
+            gl.drawElements(buffers.drawMode, buffers.indexCount, indexType, 0)
+        } else {
+            gl.drawArrays(buffers.drawMode, 0, buffers.vertexCount)
+        }
+
+        mesh.onAfterRender?.invoke(mesh)
+        return buffers.triangles
+    }
+
     private fun drawPoints(points: Points, buffers: MeshBuffers, viewProjection: Matrix4): Int {
+        gl.useProgram(program)
         gl.bindBuffer(ARRAY_BUFFER, buffers.vertexBuffer)
         gl.vertexAttribPointer(
             positionLocation,
@@ -825,6 +1277,7 @@ class WebGLRenderer(
         position: BufferAttribute,
         color: BufferAttribute?,
         uv: BufferAttribute?,
+        normal: BufferAttribute? = null,
         materialColor: Color,
         useVertexColors: Boolean,
         volumeTexture: Data3DTexture? = null
@@ -836,6 +1289,7 @@ class WebGLRenderer(
 
         val useColorAttribute = useVertexColors && color != null && color.itemSize >= COLOR_COMPONENTS
         val useUvAttribute = uv != null && uv.itemSize >= UV_COMPONENTS
+        val useNormalAttribute = normal != null && normal.itemSize >= NORMAL_COMPONENTS
         for (i in 0 until vertexCount) {
             val positionX = position.getX(i)
             val positionY = position.getY(i)
@@ -876,6 +1330,15 @@ class WebGLRenderer(
                 vertexArray.put(writeIndex++, 0f)
             }
             vertexArray.put(writeIndex++, 1f)
+            if (useNormalAttribute && i < normal!!.count) {
+                vertexArray.put(writeIndex++, normal.getX(i))
+                vertexArray.put(writeIndex++, normal.getY(i))
+                vertexArray.put(writeIndex++, normal.getZ(i))
+            } else {
+                vertexArray.put(writeIndex++, 0f)
+                vertexArray.put(writeIndex++, 1f)
+                vertexArray.put(writeIndex++, 0f)
+            }
         }
 
         return VertexData(vertexArray, vertexCount * COMPONENTS_PER_VERTEX * BYTES_PER_FLOAT)
@@ -913,6 +1376,9 @@ class WebGLRenderer(
             vertexArray.put(writeIndex++, 0f)
             vertexArray.put(writeIndex++, 0f)
             vertexArray.put(writeIndex++, sizeValue.coerceAtLeast(1f))
+            vertexArray.put(writeIndex++, 0f)
+            vertexArray.put(writeIndex++, 1f)
+            vertexArray.put(writeIndex++, 0f)
         }
 
         return VertexData(vertexArray, vertexCount * COMPONENTS_PER_VERTEX * BYTES_PER_FLOAT)
@@ -1011,7 +1477,19 @@ class WebGLRenderer(
                 useVertexColors = material.vertexColors,
                 opacity = material.opacity.coerceIn(0f, 1f),
                 alphaTest = material.alphaTest.coerceIn(0f, 1f),
-                transparent = material.transparent || material.opacity < 1f
+                transparent = material.transparent || material.opacity < 1f || material.blending == Blending.AdditiveBlending,
+                additiveBlending = material.blending == Blending.AdditiveBlending,
+                usePhysicalShader = false
+            )
+
+            is MeshPhysicalMaterial -> MeshMaterialState(
+                color = material.color,
+                useVertexColors = material.vertexColors,
+                opacity = material.opacity.coerceIn(0f, 1f),
+                alphaTest = material.alphaTest.coerceIn(0f, 1f),
+                transparent = material.transparent || material.opacity < 1f || material.hasTransmission(),
+                additiveBlending = false,
+                usePhysicalShader = true
             )
 
             is MeshStandardMaterial -> MeshMaterialState(
@@ -1019,7 +1497,9 @@ class WebGLRenderer(
                 useVertexColors = material.vertexColors,
                 opacity = material.opacity.coerceIn(0f, 1f),
                 alphaTest = material.alphaTest.coerceIn(0f, 1f),
-                transparent = material.transparent || material.opacity < 1f
+                transparent = material.transparent || material.opacity < 1f,
+                additiveBlending = false,
+                usePhysicalShader = true
             )
 
             else -> MeshMaterialState.Default
@@ -1028,6 +1508,7 @@ class WebGLRenderer(
     private fun resolveBaseColorTexture(material: io.materia.core.scene.Material?): Texture2D? =
         when (material) {
             is MeshBasicMaterial -> material.map as? Texture2D
+            is MeshPhysicalMaterial -> material.map
             is MeshStandardMaterial -> material.map
             else -> null
         }
@@ -1040,6 +1521,8 @@ class WebGLRenderer(
                 opacity = buffers.opacity,
                 alphaTest = buffers.alphaTest,
                 transparent = buffers.transparent,
+                additiveBlending = buffers.additiveBlending,
+                usePhysicalShader = buffers.usePhysicalShader,
                 texture = buffers.texture
             )
         )
@@ -1048,7 +1531,11 @@ class WebGLRenderer(
     private fun bindMeshMaterialState(state: MeshMaterialState) {
         if (state.transparent) {
             gl.enable(BLEND)
-            gl.blendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
+            if (state.additiveBlending) {
+                gl.blendFunc(SRC_ALPHA, ONE)
+            } else {
+                gl.blendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
+            }
         } else {
             gl.disable(BLEND)
         }
@@ -1375,6 +1862,8 @@ class WebGLRenderer(
         val opacity: Float,
         val alphaTest: Float,
         val transparent: Boolean,
+        val additiveBlending: Boolean = false,
+        val usePhysicalShader: Boolean = false,
         val texture: WebGLTexture? = null
     ) {
         companion object {
@@ -1401,7 +1890,9 @@ class WebGLRenderer(
         var texture: WebGLTexture?,
         var opacity: Float,
         var alphaTest: Float,
-        var transparent: Boolean
+        var transparent: Boolean,
+        var additiveBlending: Boolean = false,
+        var usePhysicalShader: Boolean = false
     )
 
     companion object {
@@ -1409,8 +1900,9 @@ class WebGLRenderer(
         private const val COLOR_COMPONENTS = 3
         private const val UV_COMPONENTS = 2
         private const val SIZE_COMPONENTS = 1
+        private const val NORMAL_COMPONENTS = 3
         private const val COMPONENTS_PER_VERTEX =
-            POSITION_COMPONENTS + COLOR_COMPONENTS + UV_COMPONENTS + SIZE_COMPONENTS
+            POSITION_COMPONENTS + COLOR_COMPONENTS + UV_COMPONENTS + SIZE_COMPONENTS + NORMAL_COMPONENTS
         private const val BYTES_PER_FLOAT = 4
         private const val VERTEX_STRIDE_BYTES = COMPONENTS_PER_VERTEX * BYTES_PER_FLOAT
         private const val COLOR_OFFSET_BYTES = POSITION_COMPONENTS * BYTES_PER_FLOAT
@@ -1418,6 +1910,8 @@ class WebGLRenderer(
             (POSITION_COMPONENTS + COLOR_COMPONENTS) * BYTES_PER_FLOAT
         private const val SIZE_OFFSET_BYTES =
             (POSITION_COMPONENTS + COLOR_COMPONENTS + UV_COMPONENTS) * BYTES_PER_FLOAT
+        private const val NORMAL_OFFSET_BYTES =
+            (POSITION_COMPONENTS + COLOR_COMPONENTS + UV_COMPONENTS + SIZE_COMPONENTS) * BYTES_PER_FLOAT
         private const val MAX_UNSIGNED_SHORT = 65535
         private const val UNSIGNED_INT = 0x1405
         private const val MAX_SAMPLES_CONST = 0x8D57

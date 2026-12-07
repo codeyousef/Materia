@@ -81,6 +81,28 @@ object BrowserAudioEngine {
 
     fun getBusVolume(name: String): Float = busVolumes[name] ?: 1f
 
+    /**
+     * Plays a dual-partial [CrystalChimeCue] (fundamental + glass-bell overtone) with optional
+     * stereo panning through the Web Audio graph.
+     */
+    fun playCrystalChime(cue: CrystalChimeCue, busName: String = "chimes") {
+        val context = contextOrNull() ?: return
+        if (state != AudioContextState.RUNNING) {
+            scope.launch { resume() }
+        }
+        val targetBus = bus(busName) ?: masterGain ?: return
+        val destination: dynamic = if (context.createStereoPanner != undefined) {
+            val panner = context.createStereoPanner()
+            panner.pan.value = cue.pan.coerceIn(-1f, 1f)
+            panner.connect(targetBus)
+            panner
+        } else {
+            targetBus
+        }
+        startProcedural(cue.fundamental, destination, loop = false, delaySeconds = 0f, onEnded = {})
+        startProcedural(cue.overtone, destination, loop = false, delaySeconds = 0.005f, onEnded = {})
+    }
+
     internal fun bus(name: String): dynamic {
         val context = contextOrNull() ?: return null
         val existing = buses[name]

@@ -83,6 +83,13 @@ class MeshPhysicalMaterial(
     var anisotropyRotation: Float = 0f,
     var anisotropyMap: Texture2D? = null,
 
+    // Optical dielectric / dispersion properties (KHR_materials_ior & KHR_materials_dispersion)
+    var ior: Float = 1.5f,
+    var dispersion: Float = 0f,
+    var specularIntensity: Float = 1f,
+    var specularColor: Color = Color.WHITE,
+    var internalBrilliance: Float = 0f,
+
     override val id: Int = generateId(),
     override var name: String = "MeshPhysicalMaterial"
 ) : Material {
@@ -141,6 +148,60 @@ class MeshPhysicalMaterial(
         get() = standardMaterial.roughness
         set(value) {
             standardMaterial.roughness = value; needsUpdate = true
+        }
+
+    var transparent: Boolean
+        get() = standardMaterial.transparent
+        set(value) {
+            standardMaterial.transparent = value; needsUpdate = true
+        }
+
+    var opacity: Float
+        get() = standardMaterial.opacity
+        set(value) {
+            standardMaterial.opacity = value; needsUpdate = true
+        }
+
+    var alphaTest: Float
+        get() = standardMaterial.alphaTest
+        set(value) {
+            standardMaterial.alphaTest = value; needsUpdate = true
+        }
+
+    var emissive: Color
+        get() = standardMaterial.emissive
+        set(value) {
+            standardMaterial.emissive = value; needsUpdate = true
+        }
+
+    var emissiveIntensity: Float
+        get() = standardMaterial.emissiveIntensity
+        set(value) {
+            standardMaterial.emissiveIntensity = value; needsUpdate = true
+        }
+
+    var map: Texture2D?
+        get() = standardMaterial.map
+        set(value) {
+            standardMaterial.map = value; needsUpdate = true
+        }
+
+    var envMapIntensity: Float
+        get() = standardMaterial.envMapIntensity
+        set(value) {
+            standardMaterial.envMapIntensity = value; needsUpdate = true
+        }
+
+    var flatShading: Boolean
+        get() = standardMaterial.flatShading
+        set(value) {
+            standardMaterial.flatShading = value; needsUpdate = true
+        }
+
+    var vertexColors: Boolean
+        get() = standardMaterial.vertexColors
+        set(value) {
+            standardMaterial.vertexColors = value; needsUpdate = true
         }
 
     // User data for custom properties
@@ -217,6 +278,77 @@ class MeshPhysicalMaterial(
             iridescenceIOR = iridescenceIOR,
             iridescenceThicknessRange = thicknessRange
         )
+
+        /**
+         * High-dispersion faceted diamond preset (n = 2.417, strong spectral fire).
+         */
+        fun diamond(
+            color: Color = Color(0.97f, 0.99f, 1.0f),
+            dispersion: Float = 0.85f,
+            roughness: Float = 0.02f,
+            internalBrilliance: Float = 0.9f
+        ): MeshPhysicalMaterial = MeshPhysicalMaterial(
+            color = color,
+            metalness = 0f,
+            roughness = roughness,
+            clearcoat = 1f,
+            clearcoatRoughness = 0.01f,
+            transmission = 0.96f,
+            thickness = 1.4f,
+            ior = 2.417f,
+            dispersion = dispersion,
+            specularIntensity = 1.3f,
+            internalBrilliance = internalBrilliance,
+            flatShading = true,
+            transparent = true,
+            opacity = 0.92f,
+            name = "DiamondPhysicalMaterial"
+        )
+
+        /**
+         * Optical crown/flint crystal glass preset for prisms, lenses, and marbles.
+         */
+        fun crystalGlass(
+            color: Color = Color(0.94f, 0.98f, 1.0f),
+            ior: Float = 1.56f,
+            dispersion: Float = 0.48f,
+            roughness: Float = 0.04f,
+            thickness: Float = 0.85f
+        ): MeshPhysicalMaterial = MeshPhysicalMaterial(
+            color = color,
+            metalness = 0f,
+            roughness = roughness,
+            clearcoat = 0.85f,
+            clearcoatRoughness = 0.02f,
+            transmission = 0.92f,
+            thickness = thickness,
+            ior = ior,
+            dispersion = dispersion,
+            specularIntensity = 1.1f,
+            transparent = true,
+            opacity = 0.86f,
+            name = "CrystalGlassMaterial"
+        )
+
+        /**
+         * Mirror-like liquid mercury conductor preset.
+         */
+        fun mercury(
+            color: Color = Color(0.92f, 0.94f, 0.97f),
+            roughness: Float = 0.025f
+        ): MeshPhysicalMaterial = MeshPhysicalMaterial(
+            color = color,
+            metalness = 1.0f,
+            roughness = roughness,
+            clearcoat = 0.6f,
+            clearcoatRoughness = 0.01f,
+            ior = 1.62f,
+            dispersion = 0.04f,
+            specularIntensity = 1.4f,
+            transparent = false,
+            opacity = 1f,
+            name = "LiquidMercuryMaterial"
+        )
     }
 
     /**
@@ -277,6 +409,11 @@ class MeshPhysicalMaterial(
         anisotropy = anisotropy,
         anisotropyRotation = anisotropyRotation,
         anisotropyMap = anisotropyMap,
+        ior = ior,
+        dispersion = dispersion,
+        specularIntensity = specularIntensity,
+        specularColor = specularColor.clone(),
+        internalBrilliance = internalBrilliance,
         name = name
     ).apply {
         userData.putAll(this@MeshPhysicalMaterial.userData)
@@ -286,6 +423,11 @@ class MeshPhysicalMaterial(
      * Check if this material uses transmission
      */
     fun hasTransmission(): Boolean = transmission > 0f
+
+    /**
+     * Check if this material uses chromatic dispersion
+     */
+    fun hasDispersion(): Boolean = dispersion > 0f
 
     /**
      * Check if this material uses clearcoat
@@ -316,6 +458,7 @@ class MeshPhysicalMaterial(
      * Get the effective IOR (Index of Refraction) for this material
      */
     fun getEffectiveIOR(): Float = when {
+        ior > 0f -> ior
         hasTransmission() -> 1.5f // Glass-like
         hasIridescence() -> iridescenceIOR
         else -> 1.4f // Default dielectric IOR

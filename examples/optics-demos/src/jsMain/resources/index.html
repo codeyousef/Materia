@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>Materia 0.4.3 — Interactive Optics &amp; Caustics Demos</title>
+    <style>
+        :root {
+            --bg-panel: rgba(255, 255, 255, 0.84);
+            --border-panel: rgba(20, 26, 36, 0.12);
+            --text-main: #18202c;
+            --text-muted: #526074;
+            --accent: #2563eb;
+            --accent-soft: rgba(37, 99, 235, 0.12);
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            font-family: "Inter", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background: #f0eee9;
+            color: var(--text-main);
+        }
+
+        #app-root {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        #optics-canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            touch-action: none;
+            cursor: grab;
+        }
+
+        #optics-canvas:active {
+            cursor: grabbing;
+        }
+
+        .top-bar {
+            position: absolute;
+            top: 16px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            padding: 6px;
+            border-radius: 14px;
+            background: var(--bg-panel);
+            border: 1px solid var(--border-panel);
+            backdrop-filter: blur(16px);
+            box-shadow: 0 10px 30px rgba(15, 23, 42, 0.10);
+            z-index: 20;
+            max-width: calc(100vw - 24px);
+        }
+
+        .demo-tab {
+            border: none;
+            background: transparent;
+            color: var(--text-muted);
+            font-size: 13px;
+            font-weight: 600;
+            padding: 8px 13px;
+            border-radius: 9px;
+            cursor: pointer;
+            transition: background 0.15s ease, color 0.15s ease;
+            white-space: nowrap;
+        }
+
+        .demo-tab:hover {
+            background: rgba(15, 23, 42, 0.06);
+            color: var(--text-main);
+        }
+
+        .demo-tab.active {
+            background: var(--text-main);
+            color: #ffffff;
+        }
+
+        .control-panel {
+            position: absolute;
+            left: 18px;
+            bottom: 18px;
+            width: min(350px, calc(100vw - 36px));
+            padding: 16px 18px;
+            border-radius: 16px;
+            background: var(--bg-panel);
+            border: 1px solid var(--border-panel);
+            backdrop-filter: blur(18px);
+            box-shadow: 0 14px 40px rgba(15, 23, 42, 0.12);
+            z-index: 20;
+        }
+
+        .panel-title {
+            margin: 0 0 4px 0;
+            font-size: 16px;
+            font-weight: 700;
+            letter-spacing: -0.01em;
+        }
+
+        .panel-subtitle {
+            margin: 0 0 12px 0;
+            font-size: 12.5px;
+            line-height: 1.45;
+            color: var(--text-muted);
+        }
+
+        .status-pill {
+            font-family: "IBM Plex Mono", "SFMono-Regular", monospace;
+            font-size: 11.5px;
+            padding: 7px 10px;
+            border-radius: 8px;
+            background: rgba(15, 23, 42, 0.06);
+            color: var(--text-main);
+            margin-bottom: 12px;
+            line-height: 1.4;
+        }
+
+        .controls-body {
+            display: flex;
+            flex-direction: column;
+            gap: 9px;
+        }
+
+        .btn-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+
+        .ctrl-btn {
+            flex: 1 1 auto;
+            border: 1px solid rgba(15, 23, 42, 0.14);
+            background: rgba(255, 255, 255, 0.85);
+            color: var(--text-main);
+            font-size: 12px;
+            font-weight: 600;
+            padding: 7px 10px;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.12s ease;
+        }
+
+        .ctrl-btn:hover {
+            background: #ffffff;
+            border-color: var(--accent);
+            color: var(--accent);
+        }
+
+        .ctrl-btn.primary {
+            background: var(--accent);
+            border-color: var(--accent);
+            color: #ffffff;
+        }
+
+        .ctrl-btn.primary:hover {
+            background: #1d4ed8;
+            color: #ffffff;
+        }
+
+        .slider-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--text-muted);
+        }
+
+        .slider-row input[type="range"] {
+            flex: 1;
+            accent-color: var(--accent);
+        }
+
+        .hint-text {
+            font-size: 11.5px;
+            color: var(--text-muted);
+            margin-top: 2px;
+        }
+    </style>
+</head>
+<body>
+<div id="app-root">
+    <canvas id="optics-canvas"></canvas>
+    <nav id="demo-tabs" class="top-bar" aria-label="Materia Optics Demos"></nav>
+    <aside id="control-panel" class="control-panel">
+        <h1 id="panel-title" class="panel-title">Materia Optics</h1>
+        <p id="panel-subtitle" class="panel-subtitle"></p>
+        <div id="status-pill" class="status-pill">Initializing renderer…</div>
+        <div id="controls-body" class="controls-body"></div>
+    </aside>
+</div>
+<script src="optics-demos.js"></script>
+</body>
+</html>
